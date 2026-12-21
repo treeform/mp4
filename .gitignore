@@ -1,0 +1,4 @@
+/tmp/
+/nimcache/
+*.exe
+/tests/tests

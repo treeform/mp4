@@ -43,7 +43,7 @@ check(Motion, MotionSums, 158, 122)
 let movie = newMp4(Motion)
 doAssert movie.frameAt(5.0/12) == 4 # Frame 4 is held for two ticks.
 doAssert movie.frameAt(6.0/12) == 5
-doAssert movie.duration == 2
+doAssert movie.duration == 2 and movie.maxFrameRate == 12
 for data in ["", "invalid", Intra[0..^2]]:
   rejects: discard newMp4(data)
 for (tag, offset) in [("stsz", 8), ("stsc", 12), ("stco", 8), ("avcC", 0)]:

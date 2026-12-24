@@ -1,5 +1,5 @@
 ## Progressive 4:2:0 in-loop filter, H.264 section 8.7.
-import reconstruct, motion
+import reconstruct, motion, profile
 
 const alphaTable = [
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -62,6 +62,7 @@ proc edge(p: var Plane, pos, step, strength, ia, ib: int, chroma: bool) =
 
 proc filterPicture*(planes: var array[3, Plane], grid: MotionGrid,
                     quantizers: seq[int], chromaOffset, alpha, beta: int) =
+  profileScope("deblock")
   let across = grid.stride div 4
   for mb, qp in quantizers:
     let mx = mb mod across

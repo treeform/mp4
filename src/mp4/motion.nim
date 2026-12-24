@@ -1,5 +1,5 @@
 ## Single-reference P-slice motion-vector prediction and interpolation.
-import reconstruct, bitstream
+import reconstruct, bitstream, profile
 
 type
   Motion* = object
@@ -104,6 +104,7 @@ proc partition(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
 
 proc compensate*(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
                  reference: array[3, Plane], x, y, kind: int, skip: bool) =
+  profileScope("motion", detail = true)
   if kind < 3:
     let w = if kind == 2: 8 else: 16
     let h = if kind == 1: 8 else: 16

@@ -1,4 +1,4 @@
-import bitstream, container, cavlc, reconstruct, motion, deblock
+import bitstream, container, cavlc, reconstruct, motion, deblock, profile
 
 type
   AvcConfig* = object
@@ -117,6 +117,7 @@ const InterPattern = [0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13,
 
 proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
                 qp: var int, chromaOffset: int) =
+  profileScope("macroblock", detail = true)
   # A negative kind denotes an already motion-compensated macroblock.
   if kind == 25:
     while (s.pos and 7) != 0: require(s.bit() == 0, "Invalid PCM alignment")
@@ -185,6 +186,7 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
       p.addResidual(px, py, cq, b, true, chromaDc[n-1][i])
 
 proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
+  profileScope("picture")
   var s = rbsp(nal)
   let idr = (nal[0].ord and 31) == 5
   require(s.ue(65535) == 0, "Multiple AVC slices are unsupported")
@@ -259,6 +261,7 @@ proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
 proc referenceBytes*(config: AvcConfig): int = config.mbWidth*config.mbHeight*384
 
 proc visible*(config: AvcConfig, surface: Surface): Picture =
+  profileScope("visible")
   result = Picture(width: config.width, height: config.height,
     bt709: config.bt709, fullRange: config.fullRange)
   for n, p in surface.planes:
@@ -287,6 +290,7 @@ proc decodeSample*(config: AvcConfig, sample: string, reference: Surface): Surfa
 
 proc rgba*(p: Picture): seq[uint8] =
   ## Converts visible 4:2:0 planes to opaque RGBA in row-major order.
+  profileScope("rgba")
   result.setLen(p.width*p.height*4)
   for j in 0..<p.height:
     for i in 0..<p.width:

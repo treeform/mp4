@@ -1,6 +1,6 @@
 ## Release benchmark for the MP4 reader. Each worker times one preloaded clip.
-import std/[algorithm, json, jsonutils, monotimes, os, osproc, strformat,
-            strutils, times]
+import std/[algorithm, json, jsonutils, monotimes, os, osproc, streams,
+            strformat, strutils, times]
 import ../src/mp4
 
 when not defined(release):
@@ -101,8 +101,12 @@ proc sample(exe, path: string, ms: int): Batch =
   if helper.len > 0:
     command = findExe("python")
     args = @[helper, "--", exe] & args
-  let (output, status) = execCmdEx(quoteShellCommand(@[command] & args))
-  if status != 0: raise newException(IOError, "Benchmark worker failed:\n" & output)
+  let worker = startProcess(command, args = args, options = {poUsePath, poStdErrToStdOut})
+  defer: worker.close()
+  var output, line: string
+  while worker.outputStream.readLine(line):
+    output.add(line & "\n")
+  if worker.waitForExit() != 0: raise newException(IOError, "Benchmark worker failed:\n" & output)
   # The optional lock helper announces a wait before forwarding worker stdout.
   parseJson(output.strip.splitLines()[^1]).jsonTo(Batch)
 

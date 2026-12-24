@@ -138,7 +138,12 @@ proc main() =
     elif arg.startsWith("--"): quit("Usage: bench_decode [--baseline=EXE] [--rounds=N] [--batch-ms=N] [CLIP ...]", 1)
     else: paths.add(absolutePath(arg))
   if rounds < 1 or ms < 1: quit("Rounds and batch milliseconds must be positive.", 1)
-  if paths.len == 0: paths = @[DataDir / "intra.mp4", DataDir / "motion.mp4"]
+  if paths.len == 0:
+    paths = @[DataDir / "intra.mp4", DataDir / "motion.mp4"]
+    let hd = DataDir.parentDir.parentDir / "tmp/bench-720p.mp4"
+    if fileExists(hd): paths.add(hd)
+    else: echo "Generate the optional 720p fixture with nim r tools/make_bench_clip.nim."
+  echo &"Nim {NimVersion}, {hostOS}/{hostCPU}, release"
   echo &"Median of {rounds} warmed batches, at least {ms} ms per workload."
   for path in paths:
     var old, current: seq[Batch]

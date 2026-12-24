@@ -52,7 +52,7 @@ nim c -d:release -o:tmp/bench-after tools/bench_decode.nim
 tmp/bench-after --baseline=tmp/bench-before
 ```
 
-The default corpus covers cropped intra pictures and variable-rate predicted pictures. Pass paths to measure other compatible clips. To reproduce the larger motion workload, generate the 30-frame 720p clip once with FFmpeg/libx264 and use the same file for both revisions.
+The default corpus covers cropped intra pictures and variable-rate predicted pictures. It also includes the 30-frame 720p motion clip when present. Generate it once with FFmpeg/libx264 and use the same file for both revisions. Pass paths to measure other compatible clips.
 
 ```sh
 nim r -d:release tools/make_bench_clip.nim

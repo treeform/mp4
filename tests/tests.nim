@@ -33,6 +33,37 @@ proc check(data, sums: string, width, height: int) =
   rejects: discard video.readFrame(-1)
   rejects: discard video.readFrame(video.frameCount)
 
+proc checkRgba() =
+  var p = Picture(width: 4, height: 4,
+    planes: [@[0'u8, 16, 235, 255, 32, 64, 96, 128, 20, 60, 100, 140, 12, 34, 56, 78],
+             @[16'u8, 128, 240, 89], @[240'u8, 128, 16, 183]])
+  for full in [false, true]:
+    for hd in [false, true]:
+      p.fullRange = full
+      p.bt709 = hd
+      let coeff = if full and hd: [403, 48, 120, 475]
+                  elif full: [359, 88, 183, 454]
+                  elif hd: [459, 55, 136, 541]
+                  else: [409, 100, 208, 516]
+      var expected = newSeq[uint8](64)
+      for i, sample in p.planes[0]:
+        let c = (i div 8)*2 + (i mod 4) div 2
+        let u = p.planes[1][c].int-128
+        let v = p.planes[2][c].int-128
+        let y = if full: 256*sample.int else: 298*(sample.int-16)
+        for j, value in [y+coeff[0]*v, y-coeff[1]*u-coeff[2]*v, y+coeff[3]*u]:
+          expected[4*i+j] = clamp((value+128) shr 8, 0, 255).uint8
+        expected[4*i+3] = 255
+      var storage: array[66, uint8]
+      storage[0] = 9
+      storage[65] = 10
+      p.rgba(storage.toOpenArray(1, 64))
+      doAssert storage[1..64] == expected and p.rgba() == expected
+      doAssert storage[0] == 9 and storage[65] == 10
+      rejects: p.rgba(storage)
+
+checkRgba()
+
 const
   Intra = staticRead("data/intra.mp4")
   Motion = staticRead("data/motion.mp4")

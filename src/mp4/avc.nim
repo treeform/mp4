@@ -167,7 +167,7 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
     if kind == 0:
       let topRight = (py mod 16 == 0 or px mod 16 != 12) and i notin [3, 11]
       luma.predict(px, py, 4, luma.modes[cell].int, topRight)
-    luma.addResidual(px, py, qp, b, big, dc[blockY(i)+blockX(i) div 4])
+    luma.addResidual(px, py, qp, b, luma.counts[cell].int, big, dc[blockY(i)+blockX(i) div 4])
   let cq = ChromaQp[clamp(qp+chromaOffset, 0, 51)]
   var chromaDc: array[2, Coeffs]
   if pattern >= 16:
@@ -181,9 +181,10 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
       let px = x div 2 + 4*(i and 1)
       let py = y div 2 + 4*(i shr 1)
       var b: Coeffs
+      let cell = p.cell(px, py)
       if pattern >= 32:
-        p.counts[p.cell(px, py)] = s.residual(p.context(px, py), 15, b).int8
-      p.addResidual(px, py, cq, b, true, chromaDc[n-1][i])
+        p.counts[cell] = s.residual(p.context(px, py), 15, b).int8
+      p.addResidual(px, py, cq, b, p.counts[cell].int, true, chromaDc[n-1][i])
 
 proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
   profileScope("picture")
@@ -288,23 +289,41 @@ proc decodeSample*(config: AvcConfig, sample: string, reference: Surface): Surfa
     else: raise newException(Mp4Error, "Unsupported NAL unit in AVC video sample")
   require(result != nil, "No AVC picture in video sample")
 
+proc rgba*(p: Picture, dest: var openArray[uint8]) =
+  ## Writes opaque row-major RGBA into caller-owned storage.
+  require(dest.len == p.width*p.height*4, "Wrong size for RGBA destination")
+  profileScope("rgba")
+  let
+    coeff = if p.fullRange:
+              (if p.bt709: [403, 48, 120, 475] else: [359, 88, 183, 454])
+            elif p.bt709: [459, 55, 136, 541]
+            else: [409, 100, 208, 516]
+    scale = if p.fullRange: 256 else: 298
+    bias = if p.fullRange: 128 else: 128-16*298
+
+  for j in countup(0, p.height-1, 2):
+    for i in countup(0, p.width-1, 2):
+      let
+        k = j*p.width+i
+        c = (j div 2)*(p.width div 2)+i div 2
+        cb = p.planes[1][c].int-128
+        cr = p.planes[2][c].int-128
+        red = bias + coeff[0]*cr
+        green = bias - coeff[1]*cb - coeff[2]*cr
+        blue = bias + coeff[3]*cb
+      template writePixel(index: int) =
+        let y = scale*p.planes[0][index].int
+        dest[index*4] = clamp((y+red) shr 8, 0, 255).uint8
+        dest[index*4+1] = clamp((y+green) shr 8, 0, 255).uint8
+        dest[index*4+2] = clamp((y+blue) shr 8, 0, 255).uint8
+        dest[index*4+3] = 255
+      writePixel(k)
+      if i+1 < p.width: writePixel(k+1)
+      if j+1 < p.height:
+        writePixel(k+p.width)
+        if i+1 < p.width: writePixel(k+p.width+1)
+
 proc rgba*(p: Picture): seq[uint8] =
   ## Converts visible 4:2:0 planes to opaque RGBA in row-major order.
-  profileScope("rgba")
-  result.setLen(p.width*p.height*4)
-  for j in 0..<p.height:
-    for i in 0..<p.width:
-      let k = j*p.width+i
-      let c = (j div 2)*(p.width div 2)+i div 2
-      let cb = p.planes[1][c].int-128
-      let cr = p.planes[2][c].int-128
-      let y = if p.fullRange: 256*p.planes[0][k].int
-              else: 298*(p.planes[0][k].int-16)
-      let coeff = if p.fullRange:
-                    (if p.bt709: [403, 48, 120, 475] else: [359, 88, 183, 454])
-                  elif p.bt709: [459, 55, 136, 541]
-                  else: [409, 100, 208, 516]
-      result[k*4] = clamp((y+coeff[0]*cr+128) shr 8, 0, 255).uint8
-      result[k*4+1] = clamp((y-coeff[1]*cb-coeff[2]*cr+128) shr 8, 0, 255).uint8
-      result[k*4+2] = clamp((y+coeff[3]*cb+128) shr 8, 0, 255).uint8
-      result[k*4+3] = 255
+  result = newSeqUninit[uint8](p.width*p.height*4)
+  p.rgba(result)

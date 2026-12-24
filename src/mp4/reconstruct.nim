@@ -60,7 +60,18 @@ proc scaleDc*(dc: var Coeffs, qp: int, chroma: bool) =
     for i in 0..3: dc.transform(i, 4, true)
     for v in dc.mitems: v = (v*scale+2) shr 2
 
-proc addResidual*(p: var Plane, x, y, qp: int, b: var Coeffs, separateDc: bool, dc: int) =
+proc addResidual*(p: var Plane, x, y, qp: int, b: var Coeffs, count: int,
+                  separateDc: bool, dc: int) =
+  # A DC-only inverse transform adds the same amount to all sixteen pixels.
+  if count == 0 or (count == 1 and not separateDc and b[0] != 0):
+    let level = if separateDc: dc else: (b[0]*Factors[qp mod 6][0]) shl (qp div 6)
+    let delta = (level+32) shr 6
+    if delta != 0:
+      for row in 0..<4:
+        let start = (y+row)*p.stride+x
+        for col in 0..<4:
+          p.pixels[start+col] = clamp(p.pixels[start+col].int+delta, 0, 255).uint8
+    return
   for i in 0..15:
     let factor = Factors[qp mod 6][(i and 1)+((i shr 2) and 1)]
     b[i] = (b[i]*factor) shl (qp div 6)

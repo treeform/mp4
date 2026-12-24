@@ -38,50 +38,87 @@ func predict(grid: MotionGrid, x, y, w, h: int, skip: bool): Motion =
   result.x = median(a.x, b.x, c.x)
   result.y = median(a.y, b.y, c.y)
 
-func pixel(p: Plane, x, y: int): int {.inline.} =
-  p.pixels[clamp(y, 0, p.pixels.len div p.stride-1)*p.stride+clamp(x, 0, p.stride-1)].int
-
 template six(a, b, c, d, e, f: int): int = a-5*b+20*c+20*d-5*e+f
 
-func horizontal(p: Plane, x, y: int): int =
-  six(p.pixel(x-2, y), p.pixel(x-1, y), p.pixel(x, y), p.pixel(x+1, y), p.pixel(x+2, y),
-      p.pixel(x+3, y))
+func horizontal(src: openArray[uint8], i: int): int {.inline.} =
+  six(src[i-2].int, src[i-1].int, src[i].int, src[i+1].int, src[i+2].int, src[i+3].int)
 
-func halfX(p: Plane, x, y: int): int = clamp((p.horizontal(x, y)+16) shr 5, 0, 255)
+func halfX(src: openArray[uint8], i: int): int {.inline.} =
+  clamp((horizontal(src, i)+16) shr 5, 0, 255)
 
-func halfY(p: Plane, x, y: int): int =
-  clamp((six(p.pixel(x, y-2), p.pixel(x, y-1), p.pixel(x, y), p.pixel(x, y+1),
-    p.pixel(x, y+2), p.pixel(x, y+3))+16) shr 5, 0, 255)
+func halfY(src: openArray[uint8], i, stride: int): int {.inline.} =
+  clamp((six(src[i-2*stride].int, src[i-stride].int, src[i].int, src[i+stride].int,
+    src[i+2*stride].int, src[i+3*stride].int)+16) shr 5, 0, 255)
 
-func luma(p: Plane, xq, yq: int): int =
-  let x = xq shr 2
-  let y = yq shr 2
-  let dx = xq and 3
-  let dy = yq and 3
-  if dx == 0 and dy == 0: return p.pixel(x, y)
+func luma(src: openArray[uint8], i, stride, dx, dy: int): int =
   if dy == 0:
-    let b = p.halfX(x, y)
+    let b = halfX(src, i)
     if dx == 2: return b
-    return (b+p.pixel(x+dx div 2, y)+1) div 2
+    return (b+src[i+dx div 2].int+1) shr 1
   if dx == 0:
-    let h = p.halfY(x, y)
+    let h = halfY(src, i, stride)
     if dy == 2: return h
-    return (h+p.pixel(x, y+dy div 2)+1) div 2
+    return (h+src[i+(dy div 2)*stride].int+1) shr 1
   if (dx and dy and 1) != 0:
-    return (p.halfX(x, y+dy div 2)+p.halfY(x+dx div 2, y)+1) div 2
-  let j = clamp((six(p.horizontal(x, y-2), p.horizontal(x, y-1), p.horizontal(x, y),
-    p.horizontal(x, y+1), p.horizontal(x, y+2), p.horizontal(x, y+3))+512) shr 10, 0, 255)
+    return (halfX(src, i+(dy div 2)*stride)+halfY(src, i+dx div 2, stride)+1) shr 1
+  let j = clamp((six(horizontal(src, i-2*stride), horizontal(src, i-stride),
+    horizontal(src, i), horizontal(src, i+stride), horizontal(src, i+2*stride),
+    horizontal(src, i+3*stride))+512) shr 10, 0, 255)
   if dx == 2 and dy == 2: return j
-  if dx == 2: return (j+p.halfX(x, y+dy div 2)+1) div 2
-  (j+p.halfY(x+dx div 2, y)+1) div 2
+  if dx == 2: return (j+halfX(src, i+(dy div 2)*stride)+1) shr 1
+  (j+halfY(src, i+dx div 2, stride)+1) shr 1
 
-func chroma(p: Plane, xq, yq: int): int =
-  let x = xq shr 3
-  let y = yq shr 3
-  let dx = xq and 7
-  let dy = yq and 7
-  ((8-dy)*((8-dx)*p.pixel(x, y)+dx*p.pixel(x+1, y)) +
-    dy*((8-dx)*p.pixel(x, y+1)+dx*p.pixel(x+1, y+1))+32) shr 6
+proc predictBlock(dst: var Plane, reference: Plane, x, y, w, h: int,
+                  mv: Motion, isLuma: static bool) =
+  const shift = when isLuma: 2 else: 3
+  const mask = (1 shl shift)-1
+  let
+    sx = x + (mv.x.int shr shift)
+    sy = y + (mv.y.int shr shift)
+    dx = mv.x.int and mask
+    dy = mv.y.int and mask
+    width = reference.stride
+    height = reference.pixels.len div width
+  if dx == 0 and dy == 0:
+    let inside = sx >= 0 and sx+w <= width
+    for row in 0..<h:
+      let src = clamp(sy+row, 0, height-1)*width
+      let dest = (y+row)*dst.stride+x
+      if inside:
+        copyMem(addr dst.pixels[dest], addr reference.pixels[src+sx], w)
+      else:
+        for col in 0..<w:
+          dst.pixels[dest+col] = reference.pixels[src+clamp(sx+col, 0, width-1)]
+    return
+
+  template interpolate(src: untyped, origin, srcStride: int) =
+    for row in 0..<h:
+      let source = origin+row*srcStride
+      let dest = (y+row)*dst.stride+x
+      for col in 0..<w:
+        let i = source+col
+        when isLuma:
+          dst.pixels[dest+col] = luma(src, i, srcStride, dx, dy).uint8
+        else:
+          let upper = (8-dx)*src[i].int + dx*src[i+1].int
+          let lower = (8-dx)*src[i+srcStride].int + dx*src[i+srcStride+1].int
+          dst.pixels[dest+col] = (((8-dy)*upper+dy*lower+32) shr 6).uint8
+
+  # The six-tap luma filter needs two samples before and three after.
+  # Extend the reference edge once per partition when the filter crosses it.
+  const before = when isLuma: 2 else: 0
+  const after = when isLuma: 3 else: 1
+  if sx >= before and sy >= before and sx+w+after <= width and sy+h+after <= height:
+    interpolate(reference.pixels, sy*width+sx, width)
+  else:
+    const maxStride = (when isLuma: 16 else: 8) + before + after
+    var patch {.noinit.}: array[maxStride*maxStride, uint8]
+    let stride = w+before+after
+    for row in 0..<h+before+after:
+      let source = clamp(sy+row-before, 0, height-1)*width
+      for col in 0..<stride:
+        patch[row*stride+col] = reference.pixels[source+clamp(sx+col-before, 0, width-1)]
+    interpolate(patch, before*stride+before, stride)
 
 proc partition(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
                reference: array[3, Plane], x, y, w, h: int, skip: bool) =
@@ -94,13 +131,9 @@ proc partition(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
   for row in y div 4..<(y+h) div 4:
     for col in x div 4..<(x+w) div 4:
       grid.cells[row*grid.stride+col] = mv
-  for n, p in planes.mpairs:
-    let scale = if n == 0: 1 else: 2
-    for row in y div scale..<(y+h) div scale:
-      for col in x div scale..<(x+w) div scale:
-        let value = if n == 0: reference[n].luma(4*col+mv.x.int, 4*row+mv.y.int)
-                    else: reference[n].chroma(8*col+mv.x.int, 8*row+mv.y.int)
-        p.pixels[row*p.stride+col] = value.uint8
+  predictBlock(planes[0], reference[0], x, y, w, h, mv, true)
+  for n in 1..2:
+    predictBlock(planes[n], reference[n], x div 2, y div 2, w div 2, h div 2, mv, false)
 
 proc compensate*(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
                  reference: array[3, Plane], x, y, kind: int, skip: bool) =

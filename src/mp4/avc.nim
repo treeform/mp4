@@ -192,8 +192,8 @@ proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
   let idr = (nal[0].ord and 31) == 5
   require(s.ue(65535) == 0, "Multiple AVC slices are unsupported")
   let kind = s.ue(9) mod 5
-  require((kind == 2 and idr) or (kind == 0 and not idr and reference != nil),
-    "Expected an AVC IDR or single-reference P picture")
+  require(kind == 2 or (kind == 0 and not idr and reference != nil),
+    "Expected an AVC I picture or a single-reference P picture")
   require((nal[0].ord and 96) != 0, "Non-reference pictures are unsupported")
   require(s.ue(255) == config.ppsId, "Unknown AVC picture header")
   discard s.bits(config.frameBits)

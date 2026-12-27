@@ -1,5 +1,6 @@
 import std/strutils
 import ../src/mp4
+from ../src/mp4/avc import parseConfig, decodeSample, visible, Surface
 
 proc checksum(p: Picture): string =
   var h = 2166136261'u32
@@ -62,6 +63,22 @@ proc checkRgba() =
       doAssert storage[0] == 9 and storage[65] == 10
       rejects: p.rgba(storage)
 
+proc checkSceneCut() =
+  # x264 Baseline, 16x16: black IDR, white non-IDR I, then a skipped P
+  # macroblock. FFmpeg decodes the last two pictures to identical white.
+  let config = parseConfig(parseHexStr(
+    "0142C00AFFE100156742C00ADA7B011000000300100000030320F1226A01000568CE0F2C80"))
+  const samples = ["0000000A6588840AF2628000A7BE", "0000000A4188882FC98A0002A718",
+                   "00000005419A402BD4"]
+  var reference: Surface
+  for i, sample in samples:
+    reference = config.decodeSample(parseHexStr(sample), reference)
+    let frame = config.visible(reference)
+    for plane, pixels in frame.planes:
+      let expected = if plane != 0: 128 else: [16, 235, 235][i]
+      for pixel in pixels: doAssert pixel.int == expected
+
+checkSceneCut()
 checkRgba()
 
 const

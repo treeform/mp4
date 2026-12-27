@@ -13,7 +13,7 @@ echo frame.width, " x ", frame.height, ", ", pixels.len, " bytes"
 
 ## Supported video
 
-The first release supports progressive 8-bit 4:2:0 H.264 Baseline video in self-contained, unfragmented MP4 files with an `avc1` sample entry. It decodes IDR and P pictures, CAVLC residuals, quarter-pixel motion compensation and the in-loop deblocking filter. Each picture uses one slice and P pictures use the previous picture as their single reference. Audio tracks are skipped.
+The first release supports progressive 8-bit 4:2:0 H.264 Baseline video in self-contained, unfragmented MP4 files with an `avc1` sample entry. It decodes I pictures (IDR and non-IDR) and single-reference P pictures, CAVLC residuals, quarter-pixel motion compensation and the in-loop deblocking filter. Each picture uses one slice and P pictures use the previous picture as their single reference. Audio tracks are skipped.
 
 The sample index supports variable frame durations, multiple chunks, 32-bit and 64-bit chunk offsets and seeking from sync samples. The output contains the visible cropped picture and exposes the AVC pixel aspect ratio. A reader owns its current reference picture. Use a separate reader per decoding thread.
 

@@ -78,8 +78,23 @@ proc checkSceneCut() =
       let expected = if plane != 0: 128 else: [16, 235, 235][i]
       for pixel in pixels: doAssert pixel.int == expected
 
+proc checkScaled() =
+  let p = Picture(width: 4, height: 4, fullRange: true,
+    planes: [@[0'u8, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+             @[128'u8, 128, 128, 128], @[128'u8, 128, 128, 128]])
+  var small: array[16, uint8]
+  p.rgbaScaled(small, 2, 2)
+  for i, v in [5'u8, 9, 21, 25]:
+    doAssert small[i*4..i*4+3] == [v, v, v, 255'u8]
+  var full: array[64, uint8]
+  p.rgbaScaled(full, 4, 4)
+  doAssert full == p.rgba()
+  rejects: p.rgbaScaled(full, 0, 4)
+  rejects: p.rgbaScaled(full, 4, 3)
+
 checkSceneCut()
 checkRgba()
+checkScaled()
 
 const
   Intra = staticRead("data/intra.mp4")
@@ -88,6 +103,24 @@ const
   MotionSums = staticRead("data/motion.fnv")
 check(Intra, IntraSums, 94, 66)
 check(Motion, MotionSums, 158, 122)
+block:
+  let threaded = newMp4(Motion, frameThreads = 4)
+  let expected = MotionSums.strip.splitLines()
+  for i in 0..expected.high:
+    doAssert threaded.readFrame(i, playing = true).checksum == expected[i]
+  for i in [0, 2, 5, 5, 9, 8, 19, 1]:
+    doAssert threaded.readFrame(i, playing = i mod 2 == 1).checksum == expected[i]
+  # Dropping a reader can leave speculative frames waiting on each other.
+  discard threaded.readFrame(2, playing = true)
+  var bad = Motion
+  let s = videoTrack(bad).samples[2]
+  for k in 0..<4: bad[s.offset+k] = '\xff'
+  let broken = newMp4(bad, frameThreads = 4)
+  rejects: discard broken.readFrame(2, playing = true)
+  doAssert broken.readFrame(0).checksum == expected[0]
+  let limited = newMp4(Motion, frameThreads = 4, maxLookaheadBytes = 0)
+  doAssert limited.retainedBytes == newMp4(Motion).retainedBytes
+  doAssert limited.readFrame(2, playing = true).checksum == expected[2]
 let movie = newMp4(Motion)
 doAssert movie.frameAt(5.0/12) == 4 # Frame 4 is held for two ticks.
 doAssert movie.frameAt(6.0/12) == 5

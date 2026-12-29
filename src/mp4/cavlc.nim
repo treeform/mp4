@@ -2,23 +2,33 @@ import bitstream, container
 include cavlctables
 
 type
-  CodeTree = seq[array[2, int16]]
+  CodeTree = object
+    nodes: seq[array[2, int16]]
+    prefix: array[256, tuple[node: int16, length: uint8]]
   Coeffs* = array[16, int]
 
 func tree(lengths, codes: openArray[int]): CodeTree =
-  result.add([0'i16, 0'i16])
+  result.nodes.add([0'i16, 0'i16])
   for symbol, length in lengths:
     if length == 0: continue
     var node = 0
     for i in countdown(length-1, 0):
       let b = (codes[symbol] shr i) and 1
       if i == 0:
-        result[node][b] = int16(-symbol-1)
+        result.nodes[node][b] = int16(-symbol-1)
       else:
-        if result[node][b] == 0:
-          result[node][b] = result.len.int16
-          result.add([0'i16, 0'i16])
-        node = result[node][b]
+        if result.nodes[node][b] == 0:
+          result.nodes[node][b] = result.nodes.len.int16
+          result.nodes.add([0'i16, 0'i16])
+        node = result.nodes[node][b]
+
+  for prefix in 0..255:
+    var node = 0'i16
+    for n in 1..8:
+      node = result.nodes[node][(prefix shr (8-n)) and 1]
+      if node <= 0 or n == 8:
+        result.prefix[prefix] = (node, n.uint8)
+        break
 
 func trees[N, M: static int](lengths, codes: array[N, array[M, int]]): array[N, CodeTree] =
   for i in 0..<N: result[i] = tree(lengths[i], codes[i])
@@ -33,8 +43,14 @@ const
 
 proc symbol(s: var Bits, t: CodeTree): int =
   var node = 0
+  if (s.pos shr 3) < s.data.len-1:
+    let entry = t.prefix[s.peekByte]
+    s.pos += entry.length.int
+    if entry.node < 0: return -entry.node.int-1
+    require(entry.node != 0, "Invalid CAVLC code")
+    node = entry.node
   while true:
-    node = t[node][s.bit()]
+    node = t.nodes[node][s.bit()]
     if node < 0: return -node-1
     require(node != 0, "Invalid CAVLC code")
 

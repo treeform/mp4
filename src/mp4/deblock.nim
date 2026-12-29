@@ -24,9 +24,14 @@ const tc0Table = [
   [10, 13, 20], [11, 15, 23], [13, 17, 25]
 ]
 
-proc edge(p: var Plane, pos, step, strength, ia, ib: int, chroma: bool) =
-  template get(k: int): int = p.pixels[pos+k*step].int
-  template put(k, v: int) = p.pixels[pos+k*step] = clamp(v, 0, 255).uint8
+type EdgePixels = ptr UncheckedArray[uint8]
+
+# Each segment is bounded once by filterPicture. Pixel differences and filter
+# sums fit in signed 32 bits, including the strongest intra filter.
+{.push overflowChecks: off.}
+proc edge(p: EdgePixels, pos, step, strength, ia, ib: int, chroma: bool) {.inline.} =
+  template get(k: int): int = p[pos+k*step].int
+  template put(k, v: int) = p[pos+k*step] = clamp(v, 0, 255).uint8
   let p0 = get(-1)
   let p1 = get(-2)
   let q0 = get(0)
@@ -60,17 +65,26 @@ proc edge(p: var Plane, pos, step, strength, ia, ib: int, chroma: bool) =
     if ap: put(-2, p1+clamp((p2+mid-2*p1) shr 1, -tc0, tc0))
     if aq: put(1, q1+clamp((q2+mid-2*q1) shr 1, -tc0, tc0))
 
-proc filterPicture*(planes: var array[3, Plane], grid: MotionGrid,
-                    quantizers: seq[int], chromaOffset, alpha, beta: int) =
+{.pop.}
+
+proc filterRows*(planes: var array[3, Plane], grid: MotionGrid,
+                    quantizers: seq[int], chromaOffset, alpha, beta, first, past: int) =
   profileScope("deblock")
   let across = grid.stride div 4
-  for mb, qp in quantizers:
+  for mb in first*across..<past*across:
+    let qp = quantizers[mb]
     let mx = mb mod across
     let my = mb div across
     for horizontal in [false, true]:
       for k in 0..3:
         if k == 0 and (if horizontal: my == 0 else: mx == 0): continue
         let neighbor = if k != 0: mb elif horizontal: mb-across else: mb-1
+        let lumaQ = (qp+quantizers[neighbor]+1) shr 1
+        let chromaQ = (ChromaQp[clamp(qp+chromaOffset, 0, 51)] +
+                       ChromaQp[clamp(quantizers[neighbor]+chromaOffset, 0, 51)]+1) shr 1
+        # A zero alpha or beta threshold makes every comparison reject the edge.
+        let minQ = 16 - min(alpha, beta)
+        if lumaQ < minQ and ((k and 1) != 0 or chromaQ < minQ): continue
         for part in 0..3:
           let bx = 4*mx+(if horizontal: part else: k)
           let by = 4*my+(if horizontal: k else: part)
@@ -87,11 +101,22 @@ proc filterPicture*(planes: var array[3, Plane], grid: MotionGrid,
             let chroma = index > 0
             if chroma and (k and 1) != 0: continue
             let size = if chroma: 2 else: 4
-            let q = if chroma: (ChromaQp[clamp(qp+chromaOffset, 0, 51)] +
-                ChromaQp[clamp(quantizers[neighbor]+chromaOffset, 0, 51)]+1) shr 1
-              else: (qp+quantizers[neighbor]+1) shr 1
+            let q = if chroma: chromaQ else: lumaQ
+            if q < minQ: continue
             let step = if horizontal: p.stride else: 1
             let along = if horizontal: 1 else: p.stride
+            let pos = by*size*p.stride+bx*size
+            let first = pos-4*step
+            let past = pos+(size-1)*along+3*step+1
+            if first < 0 or past > p.pixels.len:
+              raise newException(IndexDefect, "Invalid deblocking segment")
+            let pixels = cast[EdgePixels](p.pixels[0].addr)
+            let ia = clamp(q+alpha, 0, 51)
+            let ib = clamp(q+beta, 0, 51)
             for i in 0..<size:
-              p.edge(by*size*p.stride+bx*size+i*along, step, strength,
-                clamp(q+alpha, 0, 51), clamp(q+beta, 0, 51), chroma)
+              pixels.edge(pos+i*along, step, strength, ia, ib, chroma)
+
+proc filterPicture*(planes: var array[3, Plane], grid: MotionGrid,
+                    quantizers: seq[int], chromaOffset, alpha, beta: int) =
+  planes.filterRows(grid, quantizers, chromaOffset, alpha, beta, 0,
+                    quantizers.len div (grid.stride div 4))

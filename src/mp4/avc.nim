@@ -1,4 +1,4 @@
-import bitstream, container, cavlc, reconstruct, motion, deblock, profile
+import bitstream, container, cavlc, reconstruct, motion, deblock, profile, rowprogress
 
 type
   AvcConfig* = object
@@ -130,26 +130,26 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
           let py = y div scale+j
           p.pixels[py*p.stride+px] = s.bits(8).uint8
           p.counts[p.cell(px, py)] = 16
-          if n == 0: p.modes[p.cell(px, py)] = 2
     return
   template luma: untyped = planes[0]
   let big = kind > 0
-  for i in 0..15:
-    let px = x+blockX(i)
-    let py = y+blockY(i)
-    let cell = luma.cell(px, py)
-    var mode = 2
-    if kind == 0:
+  if kind == 0:
+    for i in 0..15:
+      let px = x+blockX(i)
+      let py = y+blockY(i)
+      let cell = luma.cell(px, py)
+      var mode = 2
       if px > 0 and py > 0:
         mode = min(luma.modes[cell-1], luma.modes[cell-luma.stride div 4]).int
       if s.bit() == 0:
         let rest = s.bits(3)
         mode = rest + ord(rest >= mode)
-    luma.modes[cell] = mode.int8
+      luma.modes[cell] = mode.int8
   let chromaMode = if kind >= 0: [2, 1, 0, 3][s.ue(3)] else: 0
   let pattern = if big: 15*((kind-1) div 12) + 16*(((kind-1) div 4) mod 3)
                 elif kind == 0: IntraPattern[s.ue(47)]
                 else: InterPattern[s.ue(47)]
+  if kind < 0 and pattern == 0: return
   if big or pattern != 0:
     qp = (qp+s.se(26)+52) mod 52
   var dc: Coeffs
@@ -158,6 +158,7 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
     dc.scaleDc(qp, false)
     luma.predict(x, y, 16, (kind-1) mod 4)
   for i in 0..15:
+    if kind < 0 and (pattern and (1 shl (i div 4))) == 0: continue
     let px = x+blockX(i)
     let py = y+blockY(i)
     let cell = luma.cell(px, py)
@@ -168,6 +169,7 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
       let topRight = (py mod 16 == 0 or px mod 16 != 12) and i notin [3, 11]
       luma.predict(px, py, 4, luma.modes[cell].int, topRight)
     luma.addResidual(px, py, qp, b, luma.counts[cell].int, big, dc[blockY(i)+blockX(i) div 4])
+  if kind < 0 and pattern < 16: return
   let cq = ChromaQp[clamp(qp+chromaOffset, 0, 51)]
   var chromaDc: array[2, Coeffs]
   if pattern >= 16:
@@ -186,7 +188,17 @@ proc macroblock(s: var Bits, planes: var array[3, Plane], x, y, kind: int,
         p.counts[cell] = s.residual(p.context(px, py), 15, b).int8
       p.addResidual(px, py, cq, b, p.counts[cell].int, true, chromaDc[n-1][i])
 
-proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
+proc newSurface*(config: AvcConfig): Surface =
+  # Allocate reference pixels on the reader's owning thread. Workers only
+  # borrow them, including when Nim is using a thread-local allocator.
+  result = Surface()
+  for i, plane in result.planes.mpairs:
+    let size = if i == 0: 16 else: 8
+    plane.stride = config.mbWidth*size
+    plane.pixels.setLen(plane.stride*config.mbHeight*size)
+
+proc picture(config: AvcConfig, nal: string, reference, output: Surface,
+             previous, progress: ptr RowProgress) =
   profileScope("picture")
   var s = rbsp(nal)
   let idr = (nal[0].ord and 31) == 5
@@ -221,29 +233,46 @@ proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
   var quantizers = newSeq[int](config.mbWidth*config.mbHeight)
   var grid = MotionGrid(stride: config.mbWidth*4,
     cells: newSeq[Motion](quantizers.len*16))
-  var planes: array[3, Plane]
+  template planes: untyped = output.planes
   for n, p in planes.mpairs:
-    let size = if n == 0: 16 else: 8
-    p = initPlane(config.mbWidth*size, config.mbHeight*size, n == 0)
+    p.initContexts(luma = n == 0)
+  defer:
+    for p in planes.mitems:
+      reset(p.counts)
+      reset(p.modes)
   var mb = 0
+  var rowEnd = config.mbWidth
+  var rowsDone = 0
+  template finishMb() =
+    inc mb
+    if progress != nil and mb == rowEnd:
+      inc rowsDone
+      rowEnd += config.mbWidth
+      if filter == 1:
+        progress.publish(rowsDone*16)
+      elif rowsDone >= 2:
+        # Intra prediction needs the unfiltered bottom line of the row above.
+        # Filter one row behind reconstruction. The next filter row can still
+        # change the bottom edge of its neighbour, so publish one row later.
+        planes.filterRows(grid, quantizers, config.chromaOffset, alpha, beta,
+                          rowsDone-2, rowsDone-1)
+        if rowsDone > 2: progress.publish((rowsDone-2)*16)
   while mb < quantizers.len:
     if kind == 0:
       let run = s.ue(quantizers.len-mb)
       for i in 0..<run:
         let x = 16*(mb mod config.mbWidth)
         let y = 16*(mb div config.mbWidth)
-        s.compensate(grid, planes, reference.planes, x, y, 0, true)
-        for j in 0..3:
-          for k in 0..3: planes[0].modes[planes[0].cell(x+k*4, y+j*4)] = 2
+        s.compensate(grid, planes, reference.planes, x, y, 0, true, previous)
         quantizers[mb] = qp
-        inc mb
+        finishMb()
       if mb == quantizers.len: break
     let x = 16*(mb mod config.mbWidth)
     let y = 16*(mb div config.mbWidth)
     var mbType = s.ue(if kind == 0: 30 else: 25)
     if kind == 0:
       if mbType < 5:
-        s.compensate(grid, planes, reference.planes, x, y, mbType, false)
+        s.compensate(grid, planes, reference.planes, x, y, mbType, false, previous)
         mbType = -1
       else: mbType -= 5
     if mbType >= 0:
@@ -251,13 +280,12 @@ proc picture(config: AvcConfig, nal: string, reference: Surface): Surface =
         for k in 0..3: grid.cells[(y div 4+j)*grid.stride+x div 4+k].known = true
     s.macroblock(planes, x, y, mbType, qp, config.chromaOffset)
     quantizers[mb] = if mbType == 25: 0 else: qp
-    inc mb
+    finishMb()
   s.finish()
-  if filter != 1: planes.filterPicture(grid, quantizers, config.chromaOffset, alpha, beta)
-  for p in planes.mitems:
-    reset(p.counts)
-    reset(p.modes)
-  Surface(planes: move(planes))
+  if filter != 1:
+    planes.filterRows(grid, quantizers, config.chromaOffset, alpha, beta,
+                      (if progress == nil: 0 else: rowsDone-1), config.mbHeight)
+  progress.publish(config.mbHeight*16)
 
 proc referenceBytes*(config: AvcConfig): int = config.mbWidth*config.mbHeight*384
 
@@ -277,29 +305,42 @@ proc visible*(config: AvcConfig, surface: Surface): Picture =
         let start = (config.cropY div scale+y)*p.stride+config.cropX div scale
         copyMem(addr result.planes[n][y*w], addr p.pixels[start], w)
 
-proc decodeSample*(config: AvcConfig, sample: string, reference: Surface): Surface =
+proc decodeInto*(config: AvcConfig, sample: string, reference, output: Surface,
+                 previous, progress: ptr RowProgress) =
   var pos = 0
+  var decoded = false
   while pos < sample.len:
     let nal = sample.nextNal(pos, config.nalBytes)
     case nal[0].ord and 31
     of 1, 5:
-      require(result == nil, "Multiple AVC slices are unsupported")
-      result = picture(config, nal, reference)
+      require(not decoded, "Multiple AVC slices are unsupported")
+      picture(config, nal, reference, output, previous, progress)
+      decoded = true
     of 6, 9, 10, 11, 12: discard # Supplemental information, delimiters and filler.
     else: raise newException(Mp4Error, "Unsupported NAL unit in AVC video sample")
-  require(result != nil, "No AVC picture in video sample")
+  require(decoded, "No AVC picture in video sample")
+
+proc decodeSample*(config: AvcConfig, sample: string, reference: Surface): Surface =
+  result = config.newSurface()
+  config.decodeInto(sample, reference, result, nil, nil)
+
+type ColourMatrix = object
+  red, greenU, greenV, blue, scale, bias: int32
+
+func colourMatrix(p: Picture): ColourMatrix =
+  let coeff = if p.fullRange:
+                (if p.bt709: [403'i32, 48, 120, 475] else: [359'i32, 88, 183, 454])
+              elif p.bt709: [459'i32, 55, 136, 541]
+              else: [409'i32, 100, 208, 516]
+  ColourMatrix(red: coeff[0], greenU: coeff[1], greenV: coeff[2], blue: coeff[3],
+               scale: (if p.fullRange: 256'i32 else: 298'i32),
+               bias: (if p.fullRange: 128'i32 else: 128'i32-16*298))
 
 proc rgba*(p: Picture, dest: var openArray[uint8]) =
   ## Writes opaque row-major RGBA into caller-owned storage.
   require(dest.len == p.width*p.height*4, "Wrong size for RGBA destination")
   profileScope("rgba")
-  let
-    coeff = if p.fullRange:
-              (if p.bt709: [403, 48, 120, 475] else: [359, 88, 183, 454])
-            elif p.bt709: [459, 55, 136, 541]
-            else: [409, 100, 208, 516]
-    scale = if p.fullRange: 256 else: 298
-    bias = if p.fullRange: 128 else: 128-16*298
+  let m = p.colourMatrix
 
   for j in countup(0, p.height-1, 2):
     for i in countup(0, p.width-1, 2):
@@ -308,11 +349,11 @@ proc rgba*(p: Picture, dest: var openArray[uint8]) =
         c = (j div 2)*(p.width div 2)+i div 2
         cb = p.planes[1][c].int-128
         cr = p.planes[2][c].int-128
-        red = bias + coeff[0]*cr
-        green = bias - coeff[1]*cb - coeff[2]*cr
-        blue = bias + coeff[3]*cb
+        red = m.bias + m.red*cr
+        green = m.bias - m.greenU*cb - m.greenV*cr
+        blue = m.bias + m.blue*cb
       template writePixel(index: int) =
-        let y = scale*p.planes[0][index].int
+        let y = m.scale*p.planes[0][index].int
         dest[index*4] = clamp((y+red) shr 8, 0, 255).uint8
         dest[index*4+1] = clamp((y+green) shr 8, 0, 255).uint8
         dest[index*4+2] = clamp((y+blue) shr 8, 0, 255).uint8
@@ -322,6 +363,68 @@ proc rgba*(p: Picture, dest: var openArray[uint8]) =
       if j+1 < p.height:
         writePixel(k+p.width)
         if i+1 < p.width: writePixel(k+p.width+1)
+
+type SamplePoint = object
+  left, right, weight: int32
+
+func samplePoint(i, input, output: int): SamplePoint =
+  # Map pixel centres in fixed point, extending the first and last samples.
+  let fixed = clamp(((2*i.int64+1)*input*128 div output)-128, 0'i64, (input.int64-1)*256)
+  result.left = (fixed shr 8).int32
+  result.right = min(result.left+1, input.int32-1)
+  result.weight = int32(fixed and 255)
+
+proc rgbaScaled*(p: Picture, dest: var openArray[uint8], width, height: int) =
+  ## Convert directly to a bilinearly scaled preview, without a full-size RGBA buffer.
+  require(width > 0 and height > 0 and width <= high(int) div height div 4 and
+    dest.len == width*height*4, "Wrong size for scaled RGBA destination")
+  require(p.width in 2..16384 and p.height in 2..16384 and
+    (p.width and 1) == 0 and (p.height and 1) == 0 and
+    p.planes[0].len == p.width*p.height and
+    p.planes[1].len == p.width*p.height div 4 and
+    p.planes[2].len == p.planes[1].len, "Invalid 4:2:0 picture")
+  if width == p.width and height == p.height:
+    p.rgba(dest)
+    return
+
+  let m = p.colourMatrix
+  var columns = newSeq[SamplePoint](width)
+  for i, point in columns.mpairs:
+    point = samplePoint(i, p.width, width)
+  type Bytes = ptr UncheckedArray[uint8]
+  let outp = cast[Bytes](dest[0].addr)
+  for row in 0..<height:
+    let y = samplePoint(row, p.height, height)
+    template line(plane, which, shift: untyped): Bytes =
+      cast[Bytes](p.planes[plane][(which.int shr shift)*(p.width shr shift)].addr)
+    let
+      y0 = line(0, y.left, 0)
+      y1 = line(0, y.right, 0)
+      u0 = line(1, y.left, 1)
+      u1 = line(1, y.right, 1)
+      v0 = line(2, y.left, 1)
+      v1 = line(2, y.right, 1)
+    # Coordinates above are clamped to the validated planes. Interpolating
+    # four bytes with 8-bit weights fits in a signed 32-bit accumulator.
+    {.push overflowChecks: off.}
+    for col, x in columns:
+      template sample(a, b: Bytes, shift: static int): int32 =
+        block:
+          let l = x.left shr shift
+          let r = x.right shr shift
+          let top = (256-x.weight)*a[l].int32 + x.weight*a[r].int32
+          let bottom = (256-x.weight)*b[l].int32 + x.weight*b[r].int32
+          ((256-y.weight)*top + y.weight*bottom + 32768) shr 16
+      let
+        luma = m.scale*sample(y0, y1, 0) + m.bias
+        cb = sample(u0, u1, 1)-128
+        cr = sample(v0, v1, 1)-128
+        k = (row*width+col)*4
+      outp[k] = clamp((luma+m.red*cr) shr 8, 0'i32, 255'i32).uint8
+      outp[k+1] = clamp((luma-m.greenU*cb-m.greenV*cr) shr 8, 0'i32, 255'i32).uint8
+      outp[k+2] = clamp((luma+m.blue*cb) shr 8, 0'i32, 255'i32).uint8
+      outp[k+3] = 255
+    {.pop.}
 
 proc rgba*(p: Picture): seq[uint8] =
   ## Converts visible 4:2:0 planes to opaque RGBA in row-major order.

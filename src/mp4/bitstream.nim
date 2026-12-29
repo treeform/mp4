@@ -10,8 +10,20 @@ proc bit*(s: var Bits): int {.inline.} =
   result = (s.data[i].ord shr (7 - (s.pos and 7))) and 1
   inc s.pos
 
-proc bits*(s: var Bits, n: int): int =
-  for i in 0..<n:
+func peekByte*(s: Bits): int {.inline.} =
+  ## The caller has checked that two bytes remain.
+  let i = s.pos shr 3
+  let pair = (s.data[i].ord shl 8) or s.data[i+1].ord
+  (pair shr (8 - (s.pos and 7))) and 255
+
+proc bits*(s: var Bits, n: int): int {.inline.} =
+  var remaining = n
+  while remaining > 0 and (s.pos shr 3) < s.data.len-1:
+    let take = min(remaining, 8)
+    result = (result shl take) or (s.peekByte shr (8-take))
+    s.pos += take
+    remaining -= take
+  for i in 0..<remaining:
     result = result shl 1 or s.bit()
 
 proc unary*(s: var Bits, limit: int): int =

@@ -1,4 +1,5 @@
 ## Frame reconstruction for progressive 8-bit AVC intra pictures.
+import std/algorithm
 import cavlc, container
 
 type Plane* = object
@@ -6,16 +7,21 @@ type Plane* = object
   pixels*: seq[uint8]
   counts*, modes*: seq[int8]
 
+proc initContexts*(p: var Plane, luma: bool) =
+  p.counts.setLen(p.pixels.len div 16)
+  if luma:
+    p.modes.setLen(p.counts.len)
+    p.modes.fill(2'i8) # Default for inter, skipped, PCM and intra16 neighbours.
+
 proc initPlane*(width, height: int, luma: bool): Plane =
   result.stride = width
   result.pixels.setLen(width*height)
-  result.counts.setLen(width*height div 16)
-  if luma: result.modes.setLen(result.counts.len)
+  result.initContexts(luma)
 
-func cell*(p: Plane, x, y: int): int =
+func cell*(p: Plane, x, y: int): int {.inline.} =
   (y div 4)*(p.stride div 4) + x div 4
 
-func context*(p: Plane, x, y: int): int =
+func context*(p: Plane, x, y: int): int {.inline.} =
   let i = p.cell(x, y)
   let left = if x > 0: int(p.counts[i-1]) else: 0
   let top = if y > 0: int(p.counts[i-p.stride div 4]) else: 0

@@ -1,5 +1,5 @@
 ## Single-reference P-slice motion-vector prediction and interpolation.
-import reconstruct, bitstream, profile
+import reconstruct, bitstream, profile, rowprogress
 
 type
   Motion* = object
@@ -38,35 +38,69 @@ func predict(grid: MotionGrid, x, y, w, h: int, skip: bool): Motion =
   result.x = median(a.x, b.x, c.x)
   result.y = median(a.y, b.y, c.y)
 
-template six(a, b, c, d, e, f: int): int = a-5*b+20*c+20*d-5*e+f
+# The caller supplies either an interior rectangle or an edge-extended patch.
+# All taps lie in that rectangle. Six byte taps fit in a signed 16-bit sum,
+# and the vertical pass over those sums fits in a signed 32-bit accumulator.
+type Pixels = ptr UncheckedArray[uint8]
 
-func horizontal(src: openArray[uint8], i: int): int {.inline.} =
-  six(src[i-2].int, src[i-1].int, src[i].int, src[i+1].int, src[i+2].int, src[i+3].int)
+{.push overflowChecks: off.}
+template six(a, b, c, d, e, f: int32): int32 =
+  (a+f) - 5*(b+e) + 20*(c+d)
 
-func halfX(src: openArray[uint8], i: int): int {.inline.} =
-  clamp((horizontal(src, i)+16) shr 5, 0, 255)
+func tap(src: Pixels, i, step: int): int32 {.inline.} =
+  six(src[i-2*step].int32, src[i-step].int32, src[i].int32,
+      src[i+step].int32, src[i+2*step].int32, src[i+3*step].int32)
 
-func halfY(src: openArray[uint8], i, stride: int): int {.inline.} =
-  clamp((six(src[i-2*stride].int, src[i-stride].int, src[i].int, src[i+stride].int,
-    src[i+2*stride].int, src[i+3*stride].int)+16) shr 5, 0, 255)
+func half(sum: int32): int32 {.inline.} =
+  clamp((sum+16) shr 5, 0'i32, 255'i32)
 
-func luma(src: openArray[uint8], i, stride, dx, dy: int): int =
-  if dy == 0:
-    let b = halfX(src, i)
-    if dx == 2: return b
-    return (b+src[i+dx div 2].int+1) shr 1
-  if dx == 0:
-    let h = halfY(src, i, stride)
-    if dy == 2: return h
-    return (h+src[i+(dy div 2)*stride].int+1) shr 1
-  if (dx and dy and 1) != 0:
-    return (halfX(src, i+(dy div 2)*stride)+halfY(src, i+dx div 2, stride)+1) shr 1
-  let j = clamp((six(horizontal(src, i-2*stride), horizontal(src, i-stride),
-    horizontal(src, i), horizontal(src, i+stride), horizontal(src, i+2*stride),
-    horizontal(src, i+3*stride))+512) shr 10, 0, 255)
-  if dx == 2 and dy == 2: return j
-  if dx == 2: return (j+halfX(src, i+(dy div 2)*stride)+1) shr 1
-  (j+halfY(src, i+dx div 2, stride)+1) shr 1
+proc lumaBlock(src, dst: Pixels, origin, stride, dest, pitch, w, h, dx, dy: int) =
+  template fill(value: untyped) =
+    for row in 0..<h:
+      for col in 0..<w:
+        let i {.inject.} = origin + row*stride + col
+        dst[dest + row*pitch + col] = value.uint8
+  if dx == 0 or dy == 0:
+    let step = if dx == 0: stride else: 1
+    let phase = dx+dy
+    if phase == 2:
+      fill(half(tap(src, i, step)))
+    else:
+      let offset = (phase div 2)*step
+      fill((half(tap(src, i, step)) + src[i+offset].int32 + 1) shr 1)
+  elif (dx and dy and 1) != 0:
+    let xOffset = dx div 2
+    let yOffset = (dy div 2)*stride
+    fill((half(tap(src, i+yOffset, 1)) + half(tap(src, i+xOffset, stride)) + 1) shr 1)
+  else:
+    # Neighbouring diagonal samples reuse five of six horizontal filter rows.
+    var sums {.noinit.}: array[21*16, int16]
+    for row in 0..<h+5:
+      for col in 0..<w:
+        sums[row*16+col] = tap(src, origin+(row-2)*stride+col, 1).int16
+    for row in 0..<h:
+      for col in 0..<w:
+        let k = row*16+col
+        template at(r: int): int32 = sums[k+r*16].int32
+        let middle = clamp((six(at(0), at(1), at(2), at(3), at(4), at(5))+512) shr 10,
+                           0'i32, 255'i32)
+        let pixel = if dx != 2:
+            (middle + half(tap(src, origin+row*stride+col+dx div 2, stride))+1) shr 1
+          elif dy != 2:
+            (middle + half(at(2+dy div 2))+1) shr 1
+          else: middle
+        dst[dest+row*pitch+col] = pixel.uint8
+
+proc chromaBlock(src, dst: Pixels, origin, stride, dest, pitch, w, h, dx, dy: int) =
+  let ax = dx.int32
+  let ay = dy.int32
+  for row in 0..<h:
+    for col in 0..<w:
+      let i = origin+row*stride+col
+      let upper = (8-ax)*src[i].int32 + ax*src[i+1].int32
+      let lower = (8-ax)*src[i+stride].int32 + ax*src[i+stride+1].int32
+      dst[dest+row*pitch+col] = (((8-ay)*upper+ay*lower+32) shr 6).uint8
+{.pop.}
 
 proc predictBlock(dst: var Plane, reference: Plane, x, y, w, h: int,
                   mv: Motion, isLuma: static bool) =
@@ -91,18 +125,19 @@ proc predictBlock(dst: var Plane, reference: Plane, x, y, w, h: int,
           dst.pixels[dest+col] = reference.pixels[src+clamp(sx+col, 0, width-1)]
     return
 
+  # The unchecked pixel kernels operate only within this validated partition.
+  const maxBlock = when isLuma: 16 else: 8
+  if w notin 1..maxBlock or h notin 1..maxBlock or dst.stride <= 0 or x < 0 or y < 0 or
+      x > dst.stride-w or y > dst.pixels.len div dst.stride-h:
+    raise newException(IndexDefect, "Invalid motion partition")
+
   template interpolate(src: untyped, origin, srcStride: int) =
-    for row in 0..<h:
-      let source = origin+row*srcStride
-      let dest = (y+row)*dst.stride+x
-      for col in 0..<w:
-        let i = source+col
-        when isLuma:
-          dst.pixels[dest+col] = luma(src, i, srcStride, dx, dy).uint8
-        else:
-          let upper = (8-dx)*src[i].int + dx*src[i+1].int
-          let lower = (8-dx)*src[i+srcStride].int + dx*src[i+srcStride+1].int
-          dst.pixels[dest+col] = (((8-dy)*upper+dy*lower+32) shr 6).uint8
+    let source = cast[Pixels](src[0].addr)
+    let target = cast[Pixels](dst.pixels[0].addr)
+    when isLuma:
+      lumaBlock(source, target, origin, srcStride, y*dst.stride+x, dst.stride, w, h, dx, dy)
+    else:
+      chromaBlock(source, target, origin, srcStride, y*dst.stride+x, dst.stride, w, h, dx, dy)
 
   # The six-tap luma filter needs two samples before and three after.
   # Extend the reference edge once per partition when the filter crosses it.
@@ -121,7 +156,7 @@ proc predictBlock(dst: var Plane, reference: Plane, x, y, w, h: int,
     interpolate(patch, before*stride+before, stride)
 
 proc partition(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
-               reference: array[3, Plane], x, y, w, h: int, skip: bool) =
+               reference: array[3, Plane], x, y, w, h: int, skip: bool, ready: ptr RowProgress) =
   var mv = grid.predict(x div 4, y div 4, w div 4, h div 4, skip)
   mv.inter = true
   mv.known = true
@@ -131,19 +166,23 @@ proc partition(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
   for row in y div 4..<(y+h) div 4:
     for col in x div 4..<(x+w) div 4:
       grid.cells[row*grid.stride+col] = mv
+  # The six-tap filter reads up to three lines below the displaced block.
+  if ready != nil:
+    let height = planes[0].pixels.len div planes[0].stride
+    ready.waitForLines(clamp(y+h+(mv.y.int shr 2)+3, 1, height))
   predictBlock(planes[0], reference[0], x, y, w, h, mv, true)
   for n in 1..2:
     predictBlock(planes[n], reference[n], x div 2, y div 2, w div 2, h div 2, mv, false)
 
 proc compensate*(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
-                 reference: array[3, Plane], x, y, kind: int, skip: bool) =
+                 reference: array[3, Plane], x, y, kind: int, skip: bool, ready: ptr RowProgress = nil) =
   profileScope("motion", detail = true)
   if kind < 3:
     let w = if kind == 2: 8 else: 16
     let h = if kind == 1: 8 else: 16
     for j in countup(0, 15, h):
       for i in countup(0, 15, w):
-        s.partition(grid, planes, reference, x+i, y+j, w, h, skip)
+        s.partition(grid, planes, reference, x+i, y+j, w, h, skip, ready)
   else:
     var types: array[4, int]
     for t in types.mitems: t = s.ue(3)
@@ -152,4 +191,4 @@ proc compensate*(s: var Bits, grid: var MotionGrid, planes: var array[3, Plane],
       let h = if t in [1, 3]: 4 else: 8
       for j in countup(0, 7, h):
         for i in countup(0, 7, w):
-          s.partition(grid, planes, reference, x+8*(k and 1)+i, y+8*(k div 2)+j, w, h, false)
+          s.partition(grid, planes, reference, x+8*(k and 1)+i, y+8*(k div 2)+j, w, h, false, ready)
